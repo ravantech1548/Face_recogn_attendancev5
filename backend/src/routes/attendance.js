@@ -171,11 +171,97 @@ router.post(
   }
 );
 
+// Helper function to get leave shortname
+function getLeaveShortName(leaveType) {
+  if (!leaveType) return '';
+  
+  const baseType = leaveType.replace(/_hf[12]$/, '');
+  const halfDaySuffix = leaveType.match(/_hf([12])$/);
+  
+  let shortName = '';
+  switch (baseType) {
+    case 'casual_leave':
+      shortName = 'CL';
+      break;
+    case 'medical_leave':
+      shortName = 'ML';
+      break;
+    case 'unpaid_leave':
+      shortName = 'UL';
+      break;
+    case 'hospitalised_leave':
+      shortName = 'HL';
+      break;
+    default:
+      shortName = baseType.toUpperCase().substring(0, 2);
+  }
+  
+  if (halfDaySuffix) {
+    shortName += halfDaySuffix[1]; // Add HF1 or HF2
+  }
+  
+  return shortName;
+}
+
+// Helper function to check if a status is a leave type
+function isLeaveType(status) {
+  if (!status) return false;
+  const leaveTypes = [
+    'casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave',
+    'casual_leave_hf1', 'casual_leave_hf2',
+    'medical_leave_hf1', 'medical_leave_hf2',
+    'unpaid_leave_hf1', 'unpaid_leave_hf2',
+    'hospitalised_leave_hf1', 'hospitalised_leave_hf2'
+  ];
+  return leaveTypes.includes(status);
+}
+
+// Helper function to calculate half-day leave times
+function calculateHalfDayTimes(workStartTime, workEndTime, breakTimeMinutes, halfDayType) {
+  // Parse times
+  const startParts = workStartTime.split(':');
+  const endParts = workEndTime.split(':');
+  const startHour = parseInt(startParts[0]);
+  const startMin = parseInt(startParts[1]);
+  const endHour = parseInt(endParts[0]);
+  const endMin = parseInt(endParts[1]);
+  
+  // Convert to minutes from midnight
+  const startMinutes = startHour * 60 + startMin;
+  const endMinutes = endHour * 60 + endMin;
+  
+  // Calculate total working minutes (excluding break)
+  const totalWorkingMinutes = endMinutes - startMinutes - breakTimeMinutes;
+  
+  // Calculate half-day duration (half of working time)
+  const halfDayMinutes = totalWorkingMinutes / 2;
+  
+  let checkInTime, checkOutTime;
+  
+  if (halfDayType === 'hf1') {
+    // Morning half: work_start_time to (work_start_time + half_day_duration)
+    checkInTime = new Date(0, 0, 1, startHour, startMin, 0);
+    const checkOutMinutes = startMinutes + halfDayMinutes;
+    const checkOutHour = Math.floor(checkOutMinutes / 60);
+    const checkOutMin = Math.floor(checkOutMinutes % 60);
+    checkOutTime = new Date(0, 0, 1, checkOutHour, checkOutMin, 0);
+  } else if (halfDayType === 'hf2') {
+    // Afternoon half: (work_start_time + half_day_duration + break_time) to work_end_time
+    const checkInMinutes = startMinutes + halfDayMinutes + breakTimeMinutes;
+    const checkInHour = Math.floor(checkInMinutes / 60);
+    const checkInMin = Math.floor(checkInMinutes % 60);
+    checkInTime = new Date(0, 0, 1, checkInHour, checkInMin, 0);
+    checkOutTime = new Date(0, 0, 1, endHour, endMin, 0);
+  }
+  
+  return { checkInTime, checkOutTime };
+}
+
 // Record leave entry (Admin only - separate from attendance actions)
 router.post(
   '/leave',
   [auth, requireAdmin, body('staffId').notEmpty().withMessage('staffId is required'), 
-   body('leaveType').isIn(['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave']).withMessage('Valid leaveType is required'),
+   body('leaveType').notEmpty().withMessage('leaveType is required'),
    body('leaveStartDate').notEmpty().withMessage('leaveStartDate is required'),
    body('leaveEndDate').notEmpty().withMessage('leaveEndDate is required')],
   async (req, res) => {
@@ -185,6 +271,24 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
       const { staffId, leaveType, leaveStartDate, leaveEndDate, notes, overwrite } = req.body;
+      
+      // Validate leave type
+      const validLeaveTypes = [
+        'casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave',
+        'casual_leave_hf1', 'casual_leave_hf2',
+        'medical_leave_hf1', 'medical_leave_hf2',
+        'unpaid_leave_hf1', 'unpaid_leave_hf2',
+        'hospitalised_leave_hf1', 'hospitalised_leave_hf2'
+      ];
+      
+      if (!validLeaveTypes.includes(leaveType)) {
+        return res.status(400).json({ message: 'Invalid leaveType. Valid types: ' + validLeaveTypes.join(', ') });
+      }
+      
+      // Check if it's a half-day leave
+      const isHalfDay = leaveType.endsWith('_hf1') || leaveType.endsWith('_hf2');
+      const halfDayType = isHalfDay ? (leaveType.endsWith('_hf1') ? 'hf1' : 'hf2') : null;
+      const baseLeaveType = isHalfDay ? leaveType.replace(/_hf[12]$/, '') : leaveType;
       
       // Validate dates
       const startDate = new Date(leaveStartDate);
@@ -247,6 +351,40 @@ router.post(
         });
       }
       
+      // Get staff working hours if it's a half-day leave
+      let staffWorkHours = null;
+      if (isHalfDay) {
+        const staffResult = await pool.query(
+          `SELECT work_start_time, work_end_time, break_time_minutes 
+           FROM staff WHERE staff_id = $1`,
+          [staffId]
+        );
+        
+        if (staffResult.rows.length === 0) {
+          return res.status(404).json({ message: 'Staff not found' });
+        }
+        
+        const staff = staffResult.rows[0];
+        staffWorkHours = {
+          workStartTime: staff.work_start_time || '09:15:00',
+          workEndTime: staff.work_end_time || '17:45:00',
+          breakTimeMinutes: staff.break_time_minutes || 30
+        };
+        
+        // Convert TIME to HH:MM format
+        if (staffWorkHours.workStartTime instanceof Date) {
+          staffWorkHours.workStartTime = staffWorkHours.workStartTime.toTimeString().slice(0, 5);
+        } else if (typeof staffWorkHours.workStartTime === 'string' && staffWorkHours.workStartTime.includes(':')) {
+          staffWorkHours.workStartTime = staffWorkHours.workStartTime.slice(0, 5);
+        }
+        
+        if (staffWorkHours.workEndTime instanceof Date) {
+          staffWorkHours.workEndTime = staffWorkHours.workEndTime.toTimeString().slice(0, 5);
+        } else if (typeof staffWorkHours.workEndTime === 'string' && staffWorkHours.workEndTime.includes(':')) {
+          staffWorkHours.workEndTime = staffWorkHours.workEndTime.slice(0, 5);
+        }
+      }
+      
       // Generate all dates in the range
       const datesInRange = [];
       const currentDate = new Date(startDate);
@@ -257,15 +395,37 @@ router.post(
         currentDate.setDate(currentDate.getDate() + 1);
       }
       
-      const attendanceNotes = notes || leaveType.replace(/_/g, ' ').toUpperCase();
+      const attendanceNotes = notes || baseLeaveType.replace(/_/g, ' ').toUpperCase() + (isHalfDay ? ` ${halfDayType.toUpperCase()}` : '');
       const createdRecords = [];
       const updatedRecords = [];
       const skippedRecords = [];
       
       // Process each date in the range
       for (const dateStr of datesInRange) {
-        const checkInTime = new Date(dateStr + 'T00:00:00');
-        const checkOutTime = new Date(dateStr + 'T00:00:00');
+        let checkInTime, checkOutTime;
+        
+        if (isHalfDay && staffWorkHours) {
+          // Calculate half-day times
+          const { checkInTime: hfCheckIn, checkOutTime: hfCheckOut } = calculateHalfDayTimes(
+            staffWorkHours.workStartTime,
+            staffWorkHours.workEndTime,
+            staffWorkHours.breakTimeMinutes,
+            halfDayType
+          );
+          
+          // Combine date with calculated time
+          const checkInHour = hfCheckIn.getHours();
+          const checkInMin = hfCheckIn.getMinutes();
+          const checkOutHour = hfCheckOut.getHours();
+          const checkOutMin = hfCheckOut.getMinutes();
+          
+          checkInTime = new Date(dateStr + `T${String(checkInHour).padStart(2, '0')}:${String(checkInMin).padStart(2, '0')}:00`);
+          checkOutTime = new Date(dateStr + `T${String(checkOutHour).padStart(2, '0')}:${String(checkOutMin).padStart(2, '0')}:00`);
+        } else {
+          // Full day leave - set times to 00:00:00
+          checkInTime = new Date(dateStr + 'T00:00:00');
+          checkOutTime = new Date(dateStr + 'T00:00:00');
+        }
         
         // Check if already has attendance record for this date
         const existing = await pool.query(
@@ -276,7 +436,13 @@ router.post(
         if (existing.rows.length > 0) {
           // Check if it's already a leave
           const existingStatus = existing.rows[0].status;
-          const leaveTypes = ['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave'];
+          const leaveTypes = [
+            'casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave',
+            'casual_leave_hf1', 'casual_leave_hf2',
+            'medical_leave_hf1', 'medical_leave_hf2',
+            'unpaid_leave_hf1', 'unpaid_leave_hf2',
+            'hospitalised_leave_hf1', 'hospitalised_leave_hf2'
+          ];
           const isExistingLeave = leaveTypes.includes(existingStatus);
           
           if (!(overwrite === true || overwrite === 'true')) {
@@ -397,13 +563,18 @@ router.post(
       const existingCheckOut = existing.rows[0].check_out_time;
       const existingStatus = existing.rows[0].status;
       
-      // Check if this is a leave type - if so, set checkout to 00:00:00
-      const leaveTypes = ['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave']
-      const isLeaveType = existingStatus && leaveTypes.includes(existingStatus)
+      // Check if this is a leave type
+      const isLeaveStatus = isLeaveType(existingStatus);
       
-      if (isLeaveType) {
-        // For leave types, checkout time should be 00:00:00
-        checkOutTime = new Date(dateStr + 'T00:00:00');
+      if (isLeaveStatus) {
+        // For full-day leave types, checkout time should be 00:00:00
+        // For half-day leave types, don't allow updating checkout via this endpoint
+        if (!existingStatus.endsWith('_hf1') && !existingStatus.endsWith('_hf2')) {
+          checkOutTime = new Date(dateStr + 'T00:00:00');
+        } else {
+          // Half-day leave - checkout time is already set correctly when leave was created
+          return res.status(400).json({ message: 'Cannot update checkout for half-day leave. Use leave actions to modify half-day leaves.' });
+        }
       } else {
         // Validate that check-out time is after check-in time (skip for leave types)
         const checkInTime = new Date(existing.rows[0].check_in_time);
@@ -514,9 +685,13 @@ router.get('/', auth, async (req, res) => {
               s.project_code, s.supervisor_name, s.break_time_minutes, s.overtime_enabled, s.work_end_time, s.ot_threshold_minutes,
               CASE 
                 -- Leave days (status is a leave type or both times are 00:00:00) should have 0 hours
+                -- Full-day leaves have 0 hours, half-day leaves calculate actual hours
                 WHEN a.status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave') 
                      OR (a.check_in_time::time = '00:00:00'::time AND a.check_out_time::time = '00:00:00'::time) THEN
                   '00:00'
+                WHEN a.status LIKE '%_hf1' OR a.status LIKE '%_hf2' THEN
+                  -- Half-day leave: calculate actual hours worked
+                  TO_CHAR((a.check_out_time - a.check_in_time), 'HH24:MI')
                 WHEN a.check_in_time IS NOT NULL AND a.check_out_time IS NOT NULL THEN
                   CASE 
                     WHEN (a.check_out_time - a.check_in_time) > INTERVAL '4 hours 30 minutes' THEN
@@ -929,7 +1104,7 @@ router.get('/export', auth, async (req, res) => {
         totalDaysWorked: attendanceData.filter(a => {
           // Exclude leave days from days worked count
           // Leave days have status as leave types or total_hours as '00:00'
-          const isLeaveStatus = a.status && ['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave'].includes(a.status);
+          const isLeaveStatus = a.status && isLeaveType(a.status);
           const isZeroHours = a.total_hours === '00:00' || !a.total_hours;
           // Count as worked if total_hours exists, is not '00:00', and status is not a leave type
           return a.total_hours && !isZeroHours && !isLeaveStatus;
@@ -963,7 +1138,7 @@ router.get('/export', auth, async (req, res) => {
         const summary = staffSummaries[record.staff_id];
         // Exclude leave days from days worked count
         // Leave days have status as leave types or total_hours as '00:00'
-        const isLeaveStatus = record.status && ['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave'].includes(record.status);
+        const isLeaveStatus = record.status && isLeaveType(record.status);
         const isZeroHours = record.total_hours === '00:00' || !record.total_hours;
         // Count as worked if total_hours exists, is not '00:00', and status is not a leave type
         if (record.total_hours && !isZeroHours && !isLeaveStatus) {
@@ -1218,7 +1393,8 @@ router.get('/calendar-view', auth, async (req, res) => {
         -- Count leave: count distinct staff with leave status for this date
         COUNT(DISTINCT CASE 
           WHEN a.attendance_id IS NOT NULL 
-               AND a.status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave')
+               AND (a.status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave')
+                    OR a.status LIKE '%_hf1' OR a.status LIKE '%_hf2')
                AND s.is_active = TRUE
           THEN a.staff_id 
         END) AS total_leave,
@@ -1305,7 +1481,8 @@ router.get('/calendar-view', auth, async (req, res) => {
         COUNT(*) as count,
         COUNT(DISTINCT staff_id) as staff_count,
         array_agg(DISTINCT staff_id) FILTER (WHERE status = 'present') as present_staff,
-        array_agg(DISTINCT staff_id) FILTER (WHERE status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave')) as leave_staff
+        array_agg(DISTINCT staff_id) FILTER (WHERE status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave')
+          OR status LIKE '%_hf1' OR status LIKE '%_hf2') as leave_staff
       FROM attendance 
       WHERE date >= $1::date AND date <= $2::date
         ${debugStaffFilter}
@@ -1469,7 +1646,8 @@ router.get('/calendar-view/export', auth, async (req, res) => {
         END) AS total_present,
         COUNT(DISTINCT CASE 
           WHEN a.attendance_id IS NOT NULL 
-               AND a.status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave')
+               AND (a.status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave')
+                    OR a.status LIKE '%_hf1' OR a.status LIKE '%_hf2')
                AND s.is_active = TRUE
           THEN a.staff_id 
         END) AS total_leave,
@@ -1911,12 +2089,14 @@ router.get('/calendar-view/detailed-summary', auth, async (req, res) => {
                 if (calDay.day_name.trim().toLowerCase() === 'sunday' && otHours > 0) {
                   sundayOTHours += otHours;
                 }
-              } else if (attendance.status === 'casual_leave' || 
-                         attendance.status === 'medical_leave' || 
-                         attendance.status === 'unpaid_leave' || 
-                         attendance.status === 'hospitalised_leave') {
-                status = attendance.status.toUpperCase().substring(0, 2); // CL, ML, UL, HL
-                absentDays += 1; // Leave counts as absent for working days
+              } else if (isLeaveType(attendance.status)) {
+                status = getLeaveShortName(attendance.status); // CL, ML, UL, HL, CL1, CL2, etc.
+                // Half-day leaves count as 0.5 absent, full-day leaves count as 1 absent
+                if (attendance.status.endsWith('_hf1') || attendance.status.endsWith('_hf2')) {
+                  absentDays += 0.5;
+                } else {
+                  absentDays += 1;
+                }
               } else {
                 status = 'P'; // Default to present if status exists but not recognized
                 presentDays++;
@@ -2230,6 +2410,8 @@ router.get('/calendar-view/:date', auth, async (req, res) => {
     const { date } = req.params;
     const { staffId } = req.query;
     
+    console.log('Calendar view date details request:', { date, staffId, userId: req.user?.userId, role: req.user?.role });
+    
     const params = [date];
     let staffFilter = '';
     
@@ -2269,14 +2451,23 @@ router.get('/calendar-view/:date', auth, async (req, res) => {
     );
     
     // Get all active staff
+    // When staffFilter is set, we need to query with the staffId parameter
+    // Since we're using a separate query, we use $1 for the staffId
     const allStaffQuery = `
       SELECT staff_id, full_name, department, designation
       FROM staff
       WHERE is_active = TRUE
-      ${staffFilter}
+      ${staffFilter ? `AND staff_id = $1` : ''}
       ORDER BY full_name
     `;
-    const allStaffResult = await pool.query(allStaffQuery, staffFilter ? params.slice(1) : []);
+    const allStaffParams = staffFilter ? [params[1]] : [];
+    let allStaffResult;
+    try {
+      allStaffResult = await pool.query(allStaffQuery, allStaffParams);
+    } catch (staffError) {
+      console.error('Error fetching staff:', staffError);
+      throw new Error(`Failed to fetch staff: ${staffError.message}`);
+    }
     
     // Get attendance for the date
     const attendanceQuery = `
@@ -2295,9 +2486,13 @@ router.get('/calendar-view/:date', auth, async (req, res) => {
         s.work_end_time,
         s.ot_threshold_minutes,
         CASE 
+          -- Full-day leaves have 0 hours
           WHEN a.status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave') 
                OR (a.check_in_time::time = '00:00:00'::time AND a.check_out_time::time = '00:00:00'::time) THEN
             '00:00'
+          -- Half-day leaves calculate actual hours worked
+          WHEN a.status LIKE '%_hf1' OR a.status LIKE '%_hf2' THEN
+            TO_CHAR((a.check_out_time - a.check_in_time), 'HH24:MI')
           WHEN a.check_in_time IS NOT NULL AND a.check_out_time IS NOT NULL THEN
             CASE 
               WHEN (a.check_out_time - a.check_in_time) > INTERVAL '4 hours 30 minutes' THEN
@@ -2308,8 +2503,12 @@ router.get('/calendar-view/:date', auth, async (req, res) => {
           ELSE NULL
         END as total_hours,
         CASE 
+          -- Full-day leaves have 0 overtime
           WHEN a.status IN ('casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave') 
                OR (a.check_in_time::time = '00:00:00'::time AND a.check_out_time::time = '00:00:00'::time) THEN
+            '00:00'
+          -- Half-day leaves have 0 overtime (they're partial days)
+          WHEN a.status LIKE '%_hf1' OR a.status LIKE '%_hf2' THEN
             '00:00'
           WHEN a.check_in_time IS NOT NULL AND a.check_out_time IS NOT NULL 
                AND s.overtime_enabled = TRUE THEN
@@ -2331,7 +2530,15 @@ router.get('/calendar-view/:date', auth, async (req, res) => {
       ORDER BY s.full_name
     `;
     
-    const attendanceResult = await pool.query(attendanceQuery, params);
+    let attendanceResult;
+    try {
+      attendanceResult = await pool.query(attendanceQuery, params);
+    } catch (attendanceError) {
+      console.error('Error fetching attendance:', attendanceError);
+      console.error('Query:', attendanceQuery);
+      console.error('Params:', params);
+      throw new Error(`Failed to fetch attendance: ${attendanceError.message}`);
+    }
     
     // Map attendance to staff
     const attendanceMap = {};
@@ -2358,7 +2565,7 @@ router.get('/calendar-view/:date', auth, async (req, res) => {
         total: staffWithAttendance.length,
         present: staffWithAttendance.filter(s => s.attendance && s.attendance.status === 'present').length,
         absent: staffWithAttendance.filter(s => !s.attendance && s.status === 'absent').length,
-        leave: staffWithAttendance.filter(s => s.attendance && ['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave'].includes(s.attendance?.status)).length,
+        leave: staffWithAttendance.filter(s => s.attendance && isLeaveType(s.attendance?.status)).length,
         nonWorking: staffWithAttendance.filter(s => s.status === 'non_working').length,
         overtime: staffWithAttendance.filter(s => s.attendance && s.attendance.overtime_hours && s.attendance.overtime_hours !== '00:00').length
       }
@@ -2656,12 +2863,14 @@ router.get('/calendar-view/detailed-summary', auth, async (req, res) => {
                 if (calDay.day_name.trim().toLowerCase() === 'sunday' && otHours > 0) {
                   sundayOTHours += otHours;
                 }
-              } else if (attendance.status === 'casual_leave' || 
-                         attendance.status === 'medical_leave' || 
-                         attendance.status === 'unpaid_leave' || 
-                         attendance.status === 'hospitalised_leave') {
-                status = attendance.status.toUpperCase().substring(0, 2); // CL, ML, UL, HL
-                absentDays += 1; // Leave counts as absent for working days
+              } else if (isLeaveType(attendance.status)) {
+                status = getLeaveShortName(attendance.status); // CL, ML, UL, HL, CL1, CL2, etc.
+                // Half-day leaves count as 0.5 absent, full-day leaves count as 1 absent
+                if (attendance.status.endsWith('_hf1') || attendance.status.endsWith('_hf2')) {
+                  absentDays += 0.5;
+                } else {
+                  absentDays += 1;
+                }
               } else {
                 status = 'P'; // Default to present if status exists but not recognized
                 presentDays++;

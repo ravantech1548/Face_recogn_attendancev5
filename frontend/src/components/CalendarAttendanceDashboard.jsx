@@ -129,7 +129,7 @@ export default function CalendarAttendanceDashboard() {
 
   // Fetch detailed data for selected date
   const { data: dateDetails, isLoading: dateDetailsLoading } = useQuery(
-    ['calendar-view-date', selectedDate],
+    ['calendar-view-date', selectedDate, staffIdFilter],
     async () => {
       const params = {}
       if (staffIdFilter) params.staffId = staffIdFilter
@@ -144,6 +144,7 @@ export default function CalendarAttendanceDashboard() {
       enabled: !!selectedDate && detailDialogOpen,
       onError: (error) => {
         console.error('Date details error:', error)
+        console.error('Error response:', error.response)
         toast.error('Failed to load date details: ' + (error.response?.data?.message || error.message))
       }
     }
@@ -677,13 +678,41 @@ export default function CalendarAttendanceDashboard() {
                           {staff.status === 'non_working' ? (
                             <Chip label="Non-Working" size="small" />
                           ) : staff.attendance ? (
-                            <Chip
-                              label={staff.attendance.status === 'present' ? 'Present' : 
-                                     ['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave'].includes(staff.attendance.status) ? 'Leave' : 
-                                     staff.attendance.status}
-                              size="small"
-                              color={staff.attendance.status === 'present' ? 'success' : 'warning'}
-                            />
+                            (() => {
+                              const status = staff.attendance.status;
+                              let label = 'Present';
+                              let color = 'success';
+                              
+                              if (status === 'present') {
+                                label = 'Present';
+                                color = 'success';
+                              } else if (status && (status.includes('casual_leave') || status.includes('medical_leave') || 
+                                       status.includes('unpaid_leave') || status.includes('hospitalised_leave'))) {
+                                // Get shortname for leave
+                                const baseType = status.replace(/_hf[12]$/, '');
+                                const halfDaySuffix = status.match(/_hf([12])$/);
+                                let shortName = '';
+                                switch (baseType) {
+                                  case 'casual_leave': shortName = 'CL'; break;
+                                  case 'medical_leave': shortName = 'ML'; break;
+                                  case 'unpaid_leave': shortName = 'UL'; break;
+                                  case 'hospitalised_leave': shortName = 'HL'; break;
+                                  default: shortName = baseType.toUpperCase().substring(0, 2);
+                                }
+                                if (halfDaySuffix) {
+                                  shortName += halfDaySuffix[1];
+                                }
+                                label = shortName;
+                                color = 'warning';
+                              } else {
+                                label = status || 'Unknown';
+                                color = 'default';
+                              }
+                              
+                              return (
+                                <Chip label={label} size="small" color={color} />
+                              );
+                            })()
                           ) : (
                             <Chip label="Absent" size="small" color="error" />
                           )}

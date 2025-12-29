@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import {
   Container,
   Paper,
@@ -34,10 +34,12 @@ export default function AttendanceAndLeaveActions() {
   // Leave Actions State
   const [leaveStaffId, setLeaveStaffId] = useState('')
   const [leaveType, setLeaveType] = useState('')
+  const [leaveHalfDay, setLeaveHalfDay] = useState('') // '' for full day, 'hf1' for morning, 'hf2' for afternoon
   const [leaveStartDate, setLeaveStartDate] = useState(new Date().toISOString().split('T')[0])
   const [leaveEndDate, setLeaveEndDate] = useState(new Date().toISOString().split('T')[0])
   const [leaveNotes, setLeaveNotes] = useState('')
   const [leaveOverwrite, setLeaveOverwrite] = useState(false)
+  const [halfDayTimes, setHalfDayTimes] = useState(null) // Store calculated half-day times
 
   // Fetch staff list
   const { data: staffList } = useQuery('staff', async () => {
@@ -111,10 +113,13 @@ export default function AttendanceAndLeaveActions() {
 
   // Leave entry mutation
   const recordLeave = useMutation(
-    async ({ staffId, leaveType, leaveStartDate, leaveEndDate, notes, overwrite }) => {
+    async ({ staffId, leaveType, leaveHalfDay, leaveStartDate, leaveEndDate, notes, overwrite }) => {
+      // Combine leave type with half-day suffix if applicable
+      const finalLeaveType = leaveHalfDay ? `${leaveType}_${leaveHalfDay}` : leaveType
+      
       const payload = {
         staffId,
-        leaveType,
+        leaveType: finalLeaveType,
         leaveStartDate,
         leaveEndDate,
         notes,
@@ -128,11 +133,13 @@ export default function AttendanceAndLeaveActions() {
         // Clear leave form
         setLeaveStaffId('')
         setLeaveType('')
+        setLeaveHalfDay('')
         const today = new Date().toISOString().split('T')[0]
         setLeaveStartDate(today)
         setLeaveEndDate(today)
         setLeaveNotes('')
         setLeaveOverwrite(false)
+        setHalfDayTimes(null)
         // Refetch attendance data
         queryClient.invalidateQueries(['attendance'])
       },
@@ -184,6 +191,58 @@ export default function AttendanceAndLeaveActions() {
     })
   }
 
+  // Calculate half-day times when staff and half-day option are selected
+  useEffect(() => {
+    if (leaveStaffId && leaveHalfDay && staffList) {
+      const selectedStaff = staffList.find(s => s.staff_id === leaveStaffId)
+      if (selectedStaff) {
+        const workStartTime = selectedStaff.work_start_time || '09:15:00'
+        const workEndTime = selectedStaff.work_end_time || '17:45:00'
+        const breakTimeMinutes = selectedStaff.break_time_minutes || 30
+        
+        // Parse times
+        const startParts = workStartTime.split(':')
+        const endParts = workEndTime.split(':')
+        const startHour = parseInt(startParts[0])
+        const startMin = parseInt(startParts[1])
+        const endHour = parseInt(endParts[0])
+        const endMin = parseInt(endParts[1])
+        
+        // Convert to minutes from midnight
+        const startMinutes = startHour * 60 + startMin
+        const endMinutes = endHour * 60 + endMin
+        
+        // Calculate total working minutes (excluding break)
+        const totalWorkingMinutes = endMinutes - startMinutes - breakTimeMinutes
+        
+        // Calculate half-day duration
+        const halfDayMinutes = totalWorkingMinutes / 2
+        
+        let checkInTime, checkOutTime
+        
+        if (leaveHalfDay === 'hf1') {
+          // Morning half
+          const checkOutMinutes = startMinutes + halfDayMinutes
+          const checkOutHour = Math.floor(checkOutMinutes / 60)
+          const checkOutMin = Math.floor(checkOutMinutes % 60)
+          checkInTime = `${String(startHour).padStart(2, '0')}:${String(startMin).padStart(2, '0')}`
+          checkOutTime = `${String(checkOutHour).padStart(2, '0')}:${String(checkOutMin).padStart(2, '0')}`
+        } else if (leaveHalfDay === 'hf2') {
+          // Afternoon half
+          const checkInMinutes = startMinutes + halfDayMinutes + breakTimeMinutes
+          const checkInHour = Math.floor(checkInMinutes / 60)
+          const checkInMin = Math.floor(checkInMinutes % 60)
+          checkInTime = `${String(checkInHour).padStart(2, '0')}:${String(checkInMin).padStart(2, '0')}`
+          checkOutTime = `${String(endHour).padStart(2, '0')}:${String(endMin).padStart(2, '0')}`
+        }
+        
+        setHalfDayTimes({ checkInTime, checkOutTime })
+      }
+    } else {
+      setHalfDayTimes(null)
+    }
+  }, [leaveStaffId, leaveHalfDay, staffList])
+
   const handleRecordLeave = () => {
     if (!leaveStaffId) {
       toast.error('Please select a staff member')
@@ -214,9 +273,16 @@ export default function AttendanceAndLeaveActions() {
       return
     }
     
+    // For half-day leaves, start and end date must be the same
+    if (leaveHalfDay && leaveStartDate !== leaveEndDate) {
+      toast.error('Half-day leave must be for a single day (start and end date must be the same)')
+      return
+    }
+    
     recordLeave.mutate({ 
       staffId: leaveStaffId, 
       leaveType,
+      leaveHalfDay,
       leaveStartDate,
       leaveEndDate,
       notes: leaveNotes || undefined,
@@ -511,15 +577,49 @@ export default function AttendanceAndLeaveActions() {
                 fullWidth
                 label="Leave Type"
                 value={leaveType}
-                onChange={(e) => setLeaveType(e.target.value)}
+                onChange={(e) => {
+                  setLeaveType(e.target.value)
+                  // Reset half-day when leave type changes
+                  if (!e.target.value) {
+                    setLeaveHalfDay('')
+                  }
+                }}
                 required
               >
-                <MenuItem value="casual_leave">Casual Leave</MenuItem>
-                <MenuItem value="medical_leave">Medical Leave</MenuItem>
-                <MenuItem value="unpaid_leave">Unpaid Leave</MenuItem>
-                <MenuItem value="hospitalised_leave">Hospitalised Leave</MenuItem>
+                <MenuItem value="casual_leave">Casual Leave (CL)</MenuItem>
+                <MenuItem value="medical_leave">Medical Leave (ML)</MenuItem>
+                <MenuItem value="unpaid_leave">Unpaid Leave (UL)</MenuItem>
+                <MenuItem value="hospitalised_leave">Hospitalised Leave (HL)</MenuItem>
               </TextField>
             </Grid>
+
+            <Grid item xs={12} sm={6} md={2}>
+              <TextField
+                select
+                fullWidth
+                label="Half Day"
+                value={leaveHalfDay}
+                onChange={(e) => setLeaveHalfDay(e.target.value)}
+                disabled={!leaveType}
+                helperText={leaveHalfDay ? (leaveHalfDay === 'hf1' ? 'Morning Half' : 'Afternoon Half') : leaveType ? 'Select for half-day leave' : 'Select leave type first'}
+              >
+                <MenuItem value="">Full Day</MenuItem>
+                <MenuItem value="hf1">Morning Half (HF1)</MenuItem>
+                <MenuItem value="hf2">Afternoon Half (HF2)</MenuItem>
+              </TextField>
+            </Grid>
+
+            {leaveHalfDay && halfDayTimes && (
+              <Grid item xs={12} sm={6} md={3}>
+                <Box sx={{ p: 1, backgroundColor: 'info.light', borderRadius: 1 }}>
+                  <Typography variant="caption" color="info.dark">
+                    <strong>Half-Day Times:</strong> {halfDayTimes.checkInTime} to {halfDayTimes.checkOutTime}
+                    <br />
+                    <small>(Based on staff working hours)</small>
+                  </Typography>
+                </Box>
+              </Grid>
+            )}
 
             <Grid item xs={12} sm={6} md={3}>
             <TextField
