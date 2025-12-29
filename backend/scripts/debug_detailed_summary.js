@@ -206,9 +206,29 @@ async function debugDetailedSummary() {
                 if (calDay.day_name.trim().toLowerCase() === 'sunday' && otHours > 0) {
                   sundayOTHours += otHours;
                 }
-              } else if (['casual_leave', 'medical_leave', 'unpaid_leave', 'hospitalised_leave'].includes(attendance.status)) {
-                status = attendance.status.toUpperCase().substring(0, 2);
-                absentDays += 1;
+              } else if (attendance.status && (attendance.status.includes('casual_leave') || attendance.status.includes('medical_leave') || 
+                       attendance.status.includes('unpaid_leave') || attendance.status.includes('hospitalised_leave'))) {
+                // Get shortname for leave
+                const baseType = attendance.status.replace(/_hf[12]$/, '');
+                const halfDaySuffix = attendance.status.match(/_hf([12])$/);
+                let shortName = '';
+                switch (baseType) {
+                  case 'casual_leave': shortName = 'CL'; break;
+                  case 'medical_leave': shortName = 'ML'; break;
+                  case 'unpaid_leave': shortName = 'UL'; break;
+                  case 'hospitalised_leave': shortName = 'HL'; break;
+                  default: shortName = baseType.toUpperCase().substring(0, 2);
+                }
+                if (halfDaySuffix) {
+                  shortName += halfDaySuffix[1];
+                }
+                status = shortName;
+                // Half-day leaves count as 0.5 absent, full-day leaves count as 1 absent
+                if (attendance.status.endsWith('_hf1') || attendance.status.endsWith('_hf2')) {
+                  absentDays += 0.5;
+                } else {
+                  absentDays += 1;
+                }
               } else {
                 status = 'P';
                 presentDays++;
